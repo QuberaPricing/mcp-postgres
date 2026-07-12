@@ -1,5 +1,7 @@
 import http from "node:http";
+import { randomUUID } from "node:crypto";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { ConfigurationError } from "./types.js";
 import { createPostgresMcpContext, createMcpServerFromContext } from "./mcp-core.js";
 
@@ -8,76 +10,114 @@ export async function startMcpServerHttp(): Promise<void> {
   try {
     await ctx.db.testConnection();
 
+    // Stateful Streamable HTTP (official MCP SDK pattern):
+    // a session (Server+Transport pair) is created on `initialize` and looked up
+    // by the `mcp-session-id` header afterwards. The db pool/logger/validator
+    // in `ctx` are shared across sessions.
+    const transports: Record<string, StreamableHTTPServerTransport> = {};
+
+    const readBody = (req: http.IncomingMessage): Promise<unknown> =>
+      new Promise((resolve) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c as Buffer));
+        req.on("end", () => {
+          const raw = Buffer.concat(chunks).toString("utf8");
+          try {
+            resolve(raw ? JSON.parse(raw) : undefined);
+          } catch {
+            resolve(undefined); // transport validates
+          }
+        });
+      });
+
     const nodeServer = http.createServer(async (req, res) => {
       if (!req.url) {
         res.statusCode = 400;
         res.end("Bad Request");
         return;
       }
+      if (!req.url.startsWith("/mcp")) {
+        res.statusCode = 404;
+        res.end("Not Found");
+        return;
+      }
 
-      if (req.method === "POST" && req.url.startsWith("/mcp")) {
-        const chunks: Buffer[] = [];
-        req.on("data", (c) => chunks.push(c as Buffer));
-        req.on("end", async () => {
-          const raw = Buffer.concat(chunks).toString("utf8");
-          let parsed: unknown = undefined;
-          try {
-            parsed = raw ? JSON.parse(raw) : undefined;
-          } catch {
-            // ignore parse error; transport validates
-          }
+      const sessionId = req.headers["mcp-session-id"] as string | undefined;
 
-          // Stateless mode: a fresh Server+Transport pair per request, as the
-          // MCP SDK requires when sessionIdGenerator is undefined. Reusing one
-          // pair makes every request after the first fail with 500.
-          const server = createMcpServerFromContext(ctx);
-          const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-          res.on("close", () => {
-            transport.close().catch(() => {});
-            server.close().catch(() => {});
-          });
+      try {
+        if (req.method === "POST") {
+          const parsed = await readBody(req);
 
-          try {
+          let transport: StreamableHTTPServerTransport;
+          if (sessionId && transports[sessionId]) {
+            transport = transports[sessionId];
+          } else if (!sessionId && isInitializeRequest(parsed)) {
+            transport = new StreamableHTTPServerTransport({
+              sessionIdGenerator: () => randomUUID(),
+              onsessioninitialized: (id) => {
+                transports[id] = transport;
+                ctx.logger.info(`MCP session initialized: ${id}`);
+              },
+            });
+            transport.onclose = () => {
+              if (transport.sessionId) delete transports[transport.sessionId];
+            };
+            const server = createMcpServerFromContext(ctx);
             await server.connect(transport);
-            await transport.handleRequest(req, res, parsed);
-          } catch (error) {
-            ctx.logger.error("Error handling MCP request", error);
-            if (!res.headersSent) {
-              res.statusCode = 500;
-              res.end();
-            }
+          } else {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                error: { code: -32000, message: "Bad Request: no valid session ID provided" },
+                id: null,
+              }),
+            );
+            return;
           }
-        });
-        return;
-      }
 
-      if (req.method === "GET" && req.url.startsWith("/mcp")) {
-        // Spec allows 405 here, but Yandex AI Studio MCP Hub treats it as fatal
-        // ("unexpected status code: 405"). Serve a compliant, empty SSE stream
-        // with periodic keepalive comments instead (no server-initiated events
-        // in stateless mode anyway).
-        res.writeHead(200, {
-          "Content-Type": "text/event-stream",
-          "Cache-Control": "no-cache, no-transform",
-          Connection: "keep-alive",
-        });
-        res.write(": keepalive\n\n");
-        const keepalive = setInterval(() => {
+          await transport.handleRequest(req, res, parsed);
+          return;
+        }
+
+        if (req.method === "GET") {
+          if (sessionId && transports[sessionId]) {
+            // Session-bound SSE stream — handled by the SDK transport.
+            await transports[sessionId].handleRequest(req, res);
+            return;
+          }
+          // Tolerant fallback for clients probing GET without a session:
+          // a compliant, empty keepalive SSE stream (405 breaks Yandex MCP Hub).
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache, no-transform",
+            Connection: "keep-alive",
+          });
           res.write(": keepalive\n\n");
-        }, 15000);
-        req.on("close", () => clearInterval(keepalive));
-        return;
-      }
+          const keepalive = setInterval(() => res.write(": keepalive\n\n"), 15000);
+          req.on("close", () => clearInterval(keepalive));
+          return;
+        }
 
-      if (req.method === "DELETE" && req.url.startsWith("/mcp")) {
-        // Session termination: nothing to clean up in stateless mode.
-        res.statusCode = 204;
-        res.end();
-        return;
-      }
+        if (req.method === "DELETE") {
+          if (sessionId && transports[sessionId]) {
+            await transports[sessionId].handleRequest(req, res);
+            return;
+          }
+          res.statusCode = 204;
+          res.end();
+          return;
+        }
 
-      res.statusCode = 404;
-      res.end("Not Found");
+        res.statusCode = 405;
+        res.end("Method Not Allowed");
+      } catch (error) {
+        ctx.logger.error("Error handling MCP request", error);
+        if (!res.headersSent) {
+          res.statusCode = 500;
+          res.end();
+        }
+      }
     });
 
     const port = Number(process.env.PORT ?? 3000);
@@ -88,6 +128,9 @@ export async function startMcpServerHttp(): Promise<void> {
     const shutdown = async (signal: string) => {
       ctx.logger.info(`Received ${signal}, shutting down gracefully...`);
       try {
+        for (const t of Object.values(transports)) {
+          await t.close().catch(() => {});
+        }
         nodeServer.close();
         await ctx.db.close();
         ctx.logger.info("Shutdown complete");
