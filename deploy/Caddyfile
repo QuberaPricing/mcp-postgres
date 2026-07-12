@@ -1,16 +1,33 @@
+{
+    email bekchen25@gmail.com
+}
+
+# ---------- Основное приложение (b-pn-agent), HTTPS ----------
+app.158-160-53-150.sslip.io {
+    # приложение слушает порт 5000 на хосте (docker-сеть p-pn-agent-deploy)
+    reverse_proxy host.docker.internal:5000
+}
+
+# ---------- MCP-сервер PostgreSQL, HTTPS + bearer ----------
+mcp.158-160-53-150.sslip.io {
+    route {
+        @authorized {
+            # БЕЗ префикса "Bearer": Yandex AI Studio MCP Hub шлёт токен как есть
+            header Authorization "{$BEARER_TOKEN}"
+        }
+        reverse_proxy @authorized postgres-mcp:3000
+        respond 401
+    }
+}
+
+# ---------- Старый HTTP-вход MCP (оставлен на переходный период) ----------
 :8000 {
-    # Access-лог: видно каждый запрос от MCP Hub (метод, путь, статус, длительность)
     log {
         output stdout
         format console
     }
-
-    # route{} обязателен: без него Caddy сортирует respond/reverse_proxy
-    # по внутреннему приоритету и respond 401 может сработать раньше матчера.
     route {
         @authorized {
-            # БЕЗ префикса "Bearer": Yandex AI Studio MCP Hub с типом авторизации
-            # "access token" шлёт заголовок Authorization: <токен> как есть.
             header Authorization "{$BEARER_TOKEN}"
         }
         reverse_proxy @authorized postgres-mcp:3000

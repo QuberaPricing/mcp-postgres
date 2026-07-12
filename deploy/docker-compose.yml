@@ -45,11 +45,19 @@ services:
     restart: unless-stopped
     env_file: .env
     ports:
-      - "8000:8000"
+      - "80:80"       # HTTP -> редирект на HTTPS + ACME-челленджи Let's Encrypt
+      - "443:443"     # HTTPS: app.* и mcp.*
+      - "8000:8000"   # старый HTTP-вход MCP (можно убрать после перевода Hub на https)
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # доступ к приложению на хосте (:5000)
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data       # ВАЖНО: хранилище сертификатов — переживает recreate
+      - caddy_config:/config
     depends_on:
       - postgres-mcp
 
 volumes:
   pgdata:
+  caddy_data:
+  caddy_config:
