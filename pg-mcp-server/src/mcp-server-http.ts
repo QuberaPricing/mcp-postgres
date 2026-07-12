@@ -51,9 +51,28 @@ export async function startMcpServerHttp(): Promise<void> {
         return;
       }
 
-      if ((req.method === "GET" || req.method === "DELETE") && req.url.startsWith("/mcp")) {
-        res.statusCode = 405;
-        res.end("Method Not Allowed (stateless mode: no persistent sessions)");
+      if (req.method === "GET" && req.url.startsWith("/mcp")) {
+        // Spec allows 405 here, but Yandex AI Studio MCP Hub treats it as fatal
+        // ("unexpected status code: 405"). Serve a compliant, empty SSE stream
+        // with periodic keepalive comments instead (no server-initiated events
+        // in stateless mode anyway).
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+        });
+        res.write(": keepalive\n\n");
+        const keepalive = setInterval(() => {
+          res.write(": keepalive\n\n");
+        }, 15000);
+        req.on("close", () => clearInterval(keepalive));
+        return;
+      }
+
+      if (req.method === "DELETE" && req.url.startsWith("/mcp")) {
+        // Session termination: nothing to clean up in stateless mode.
+        res.statusCode = 204;
+        res.end();
         return;
       }
 
