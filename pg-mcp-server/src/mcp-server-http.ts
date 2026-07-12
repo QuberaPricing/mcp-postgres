@@ -1,20 +1,28 @@
 import http from "node:http";
 import { randomUUID } from "node:crypto";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { ConfigurationError } from "./types.js";
 import { createPostgresMcpContext, createMcpServerFromContext } from "./mcp-core.js";
 
+/**
+ * Dual-transport MCP HTTP server (official SDK backwards-compatibility pattern):
+ *
+ * 1. Streamable HTTP (2025-03-26): POST initialize -> session via `mcp-session-id`
+ *    header; subsequent POST/GET/DELETE routed by that header.
+ * 2. Legacy HTTP+SSE (2024-11-05): GET /mcp (no session header) -> SSE stream that
+ *    immediately emits an `endpoint` event; client POSTs messages to
+ *    /mcp?sessionId=..., responses flow back over the SSE stream.
+ *    (Yandex AI Studio MCP Hub uses this flow: it only ever opens GET first.)
+ */
 export async function startMcpServerHttp(): Promise<void> {
   const ctx = createPostgresMcpContext("http");
   try {
     await ctx.db.testConnection();
 
-    // Stateful Streamable HTTP (official MCP SDK pattern):
-    // a session (Server+Transport pair) is created on `initialize` and looked up
-    // by the `mcp-session-id` header afterwards. The db pool/logger/validator
-    // in `ctx` are shared across sessions.
-    const transports: Record<string, StreamableHTTPServerTransport> = {};
+    const streamableTransports: Record<string, StreamableHTTPServerTransport> = {};
+    const sseTransports: Record<string, SSEServerTransport> = {};
 
     const readBody = (req: http.IncomingMessage): Promise<unknown> =>
       new Promise((resolve) => {
@@ -36,31 +44,46 @@ export async function startMcpServerHttp(): Promise<void> {
         res.end("Bad Request");
         return;
       }
-      if (!req.url.startsWith("/mcp")) {
+      const url = new URL(req.url, "http://localhost");
+      if (!url.pathname.startsWith("/mcp")) {
         res.statusCode = 404;
         res.end("Not Found");
         return;
       }
 
-      const sessionId = req.headers["mcp-session-id"] as string | undefined;
+      const streamableSessionId = req.headers["mcp-session-id"] as string | undefined;
+      const sseSessionId = url.searchParams.get("sessionId");
 
       try {
         if (req.method === "POST") {
-          const parsed = await readBody(req);
+          // Legacy HTTP+SSE: message for an existing GET stream.
+          if (sseSessionId) {
+            const sse = sseTransports[sseSessionId];
+            if (!sse) {
+              res.statusCode = 404;
+              res.end("Unknown SSE session");
+              return;
+            }
+            const parsed = await readBody(req);
+            await sse.handlePostMessage(req, res, parsed);
+            return;
+          }
 
+          // Streamable HTTP.
+          const parsed = await readBody(req);
           let transport: StreamableHTTPServerTransport;
-          if (sessionId && transports[sessionId]) {
-            transport = transports[sessionId];
-          } else if (!sessionId && isInitializeRequest(parsed)) {
+          if (streamableSessionId && streamableTransports[streamableSessionId]) {
+            transport = streamableTransports[streamableSessionId];
+          } else if (!streamableSessionId && isInitializeRequest(parsed)) {
             transport = new StreamableHTTPServerTransport({
               sessionIdGenerator: () => randomUUID(),
               onsessioninitialized: (id) => {
-                transports[id] = transport;
-                ctx.logger.info(`MCP session initialized: ${id}`);
+                streamableTransports[id] = transport;
+                ctx.logger.info(`Streamable HTTP session initialized: ${id}`);
               },
             });
             transport.onclose = () => {
-              if (transport.sessionId) delete transports[transport.sessionId];
+              if (transport.sessionId) delete streamableTransports[transport.sessionId];
             };
             const server = createMcpServerFromContext(ctx);
             await server.connect(transport);
@@ -75,33 +98,32 @@ export async function startMcpServerHttp(): Promise<void> {
             );
             return;
           }
-
           await transport.handleRequest(req, res, parsed);
           return;
         }
 
         if (req.method === "GET") {
-          if (sessionId && transports[sessionId]) {
-            // Session-bound SSE stream — handled by the SDK transport.
-            await transports[sessionId].handleRequest(req, res);
+          // Streamable HTTP: session-bound standalone stream.
+          if (streamableSessionId && streamableTransports[streamableSessionId]) {
+            await streamableTransports[streamableSessionId].handleRequest(req, res);
             return;
           }
-          // Tolerant fallback for clients probing GET without a session:
-          // a compliant, empty keepalive SSE stream (405 breaks Yandex MCP Hub).
-          res.writeHead(200, {
-            "Content-Type": "text/event-stream",
-            "Cache-Control": "no-cache, no-transform",
-            Connection: "keep-alive",
+          // Legacy HTTP+SSE: open stream, SDK emits the `endpoint` event itself.
+          const sse = new SSEServerTransport("/mcp", res);
+          sseTransports[sse.sessionId] = sse;
+          ctx.logger.info(`Legacy SSE session opened: ${sse.sessionId}`);
+          res.on("close", () => {
+            delete sseTransports[sse.sessionId];
+            ctx.logger.info(`Legacy SSE session closed: ${sse.sessionId}`);
           });
-          res.write(": keepalive\n\n");
-          const keepalive = setInterval(() => res.write(": keepalive\n\n"), 15000);
-          req.on("close", () => clearInterval(keepalive));
+          const server = createMcpServerFromContext(ctx);
+          await server.connect(sse); // connect() starts the transport and sends `endpoint`
           return;
         }
 
         if (req.method === "DELETE") {
-          if (sessionId && transports[sessionId]) {
-            await transports[sessionId].handleRequest(req, res);
+          if (streamableSessionId && streamableTransports[streamableSessionId]) {
+            await streamableTransports[streamableSessionId].handleRequest(req, res);
             return;
           }
           res.statusCode = 204;
@@ -128,7 +150,10 @@ export async function startMcpServerHttp(): Promise<void> {
     const shutdown = async (signal: string) => {
       ctx.logger.info(`Received ${signal}, shutting down gracefully...`);
       try {
-        for (const t of Object.values(transports)) {
+        for (const t of Object.values(streamableTransports)) {
+          await t.close().catch(() => {});
+        }
+        for (const t of Object.values(sseTransports)) {
           await t.close().catch(() => {});
         }
         nodeServer.close();

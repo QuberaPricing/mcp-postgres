@@ -1,4 +1,10 @@
 :8000 {
+    # Access-лог: видно каждый запрос от MCP Hub (метод, путь, статус, длительность)
+    log {
+        output stdout
+        format console
+    }
+
     # route{} обязателен: без него Caddy сортирует respond/reverse_proxy
     # по внутреннему приоритету и respond 401 может сработать раньше матчера.
     route {
