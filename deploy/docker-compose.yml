@@ -13,11 +13,11 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./initdb:/docker-entrypoint-initdb.d:ro
-    # Наружу в интернет 5432 НЕ публикуем; привязка только к localhost VM,
-    # чтобы приложение (back-develop, другая docker-сеть) ходило в auth-схему
-    # через host.docker.internal.
+    # Привязка к IP docker-моста (host-gateway): доступно контейнерам этого хоста
+    # через host.docker.internal, из интернета закрыто Security Group'ой
+    # (правила для 5432 в SG нет).
     ports:
-      - "127.0.0.1:5432:5432"
+      - "172.17.0.1:5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${PG_ADMIN_USER} -d ${PG_DB}"]
       interval: 5s
