@@ -3,14 +3,19 @@
 }
 
 # ---------- Основное приложение (b-pn-agent), HTTPS ----------
-# Брендированное имя + старое как алиас (у каждого свой сертификат)
-qubera.158-160-53-150.sslip.io, app.158-160-53-150.sslip.io {
+# Главный сайт — qubera.io; app.* и sslip-имена — алиасы на переходный период
+qubera.io, app.qubera.io, qubera.158-160-53-150.sslip.io, app.158-160-53-150.sslip.io {
     # приложение слушает порт 5000 на хосте (docker-сеть p-pn-agent-deploy)
     reverse_proxy host.docker.internal:5000
 }
 
+# www -> корень
+www.qubera.io {
+    redir https://qubera.io{uri} permanent
+}
+
 # ---------- MCP-сервер PostgreSQL, HTTPS + bearer ----------
-mcp.qubera.158-160-53-150.sslip.io, mcp.158-160-53-150.sslip.io {
+mcp.qubera.io, mcp.qubera.158-160-53-150.sslip.io, mcp.158-160-53-150.sslip.io {
     route {
         @authorized {
             # БЕЗ префикса "Bearer": Yandex AI Studio MCP Hub шлёт токен как есть
