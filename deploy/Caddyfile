@@ -1,0 +1,13 @@
+:8000 {
+    # route{} обязателен: без него Caddy сортирует respond/reverse_proxy
+    # по внутреннему приоритету и respond 401 может сработать раньше матчера.
+    route {
+        @authorized {
+            # БЕЗ префикса "Bearer": Yandex AI Studio MCP Hub с типом авторизации
+            # "access token" шлёт заголовок Authorization: <токен> как есть.
+            header Authorization "{$BEARER_TOKEN}"
+        }
+        reverse_proxy @authorized postgres-mcp:3000
+        respond 401
+    }
+}
